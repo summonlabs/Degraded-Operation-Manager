@@ -30,20 +30,19 @@ void PrintUsage() {
       "  validate-policy --file POLICY\n"
       "  status          --store DIR\n"
       "  history         --store DIR [--limit N]\n"
-      "  evaluate        --store DIR --policy POLICY --evidence EVIDENCE [--now-ms N]\n"
-      "                  [--tick N] [--key HEX] [--incarnation N] [--authority NAME]\n"
-      "  authorize       --store DIR --policy POLICY --now-ms N --ttl-ms N [--key HEX]\n"
-      "                  [--incarnation N] [--authority NAME]\n"
+      "  evaluate        --store DIR --policy POLICY --evidence EVIDENCE --incarnation N\n"
+      "                  [--now-ms N] [--tick N] [--key HEX] [--authority NAME]\n"
+      "  authorize       --store DIR --policy POLICY --ttl-ms N --incarnation N\n"
+      "                  [--now-ms N] [--key HEX] [--authority NAME]\n"
       "  acknowledge     --store DIR --policy POLICY --authorization N --owner NAME\n"
-      "                  [--status accepted|partially-accepted|rejected] [--now-ms N]\n"
-      "                  [--key HEX] [--incarnation N] [--authority NAME]\n"
+      "                  --incarnation N [--status accepted|partially-accepted|rejected]\n"
+      "                  [--now-ms N] [--key HEX] [--authority NAME]\n"
       "  verify          --store DIR --policy POLICY --authorization N --owner NAME\n"
-      "                  [--outcome effective|partially-effective|ineffective|unknown]\n"
+      "                  --incarnation N [--outcome effective|partially-effective|ineffective|unknown]\n"
       "                  [--effect-digest HEX] [--source-digest HEX] [--now-ms N]\n"
-      "                  [--key HEX] [--incarnation N] [--authority NAME]\n"
+      "                  [--key HEX] [--authority NAME]\n"
       "  clear-latch     --store DIR --policy POLICY --evidence EVIDENCE --cause-digest HEX\n"
-      "                  --authority NAME [--now-ms N] [--tick N] [--key HEX]\n"
-      "                  [--incarnation N]\n"
+      "                  --authority NAME --incarnation N [--now-ms N] [--tick N] [--key HEX]\n"
       "  adopt-epoch     --store DIR --policy POLICY --incarnation N [--authority NAME]\n";
 }
 
@@ -537,8 +536,65 @@ int CommandAdoptEpoch(const Arguments& arguments) {
 
 }  // namespace
 
+namespace {
+int Run(const Arguments& arguments) {
+  const std::string command = arguments.positional.front();
+  const auto run = [&arguments](std::initializer_list<std::string_view> known,
+                                int (*body)(const Arguments&)) {
+    const dom::Status accepted = dom::tools::CheckArguments(arguments, 1, known);
+    return accepted.ok() ? body(arguments) : dom::tools::Fail(accepted);
+  };
+  if (command == "version") {
+    return run({}, [](const Arguments&) {
+      std::cout << dom::kProductName << " " << dom::VersionString() << "\n";
+      return 0;
+    });
+  }
+  if (command == "validate-policy") {
+    return run({"file"}, CommandValidatePolicy);
+  }
+  if (command == "status") {
+    return run({"store"}, CommandStatus);
+  }
+  if (command == "history") {
+    return run({"store", "limit"}, CommandHistory);
+  }
+  if (command == "evaluate") {
+    return run({"store", "policy", "incarnation", "authority", "key", "now-ms",
+                "evidence", "tick"},
+               CommandEvaluate);
+  }
+  if (command == "authorize") {
+    return run({"store", "policy", "incarnation", "authority", "key", "now-ms",
+                "ttl-ms"},
+               CommandAuthorize);
+  }
+  if (command == "acknowledge") {
+    return run({"store", "policy", "incarnation", "authority", "key", "now-ms",
+                "authorization", "owner", "status"},
+               CommandAcknowledge);
+  }
+  if (command == "verify") {
+    return run({"store", "policy", "incarnation", "authority", "key", "now-ms",
+                "authorization", "owner", "outcome", "effect-digest", "source-digest"},
+               CommandVerify);
+  }
+  if (command == "clear-latch") {
+    return run({"store", "policy", "incarnation", "authority", "key", "now-ms",
+                "evidence", "cause-digest", "tick"},
+               CommandClearLatch);
+  }
+  if (command == "adopt-epoch") {
+    return run({"store", "policy", "incarnation", "authority"}, CommandAdoptEpoch);
+  }
+  PrintUsage();
+  return dom::tools::Fail("unknown command '" + command + "'");
+}
+
+}  // namespace
+
 int main(int argc, char** argv) {
-  auto arguments = dom::tools::ParseArguments(argc, argv);
+  auto arguments = dom::tools::ParseArguments(dom::tools::ProcessArguments(argc, argv));
   if (!arguments) {
     return dom::tools::Fail(arguments.status());
   }
@@ -546,38 +602,5 @@ int main(int argc, char** argv) {
     PrintUsage();
     return 1;
   }
-  const std::string command = arguments.value().positional.front();
-  if (command == "version") {
-    std::cout << dom::kProductName << " " << dom::VersionString() << "\n";
-    return 0;
-  }
-  if (command == "validate-policy") {
-    return CommandValidatePolicy(arguments.value());
-  }
-  if (command == "status") {
-    return CommandStatus(arguments.value());
-  }
-  if (command == "history") {
-    return CommandHistory(arguments.value());
-  }
-  if (command == "evaluate") {
-    return CommandEvaluate(arguments.value());
-  }
-  if (command == "authorize") {
-    return CommandAuthorize(arguments.value());
-  }
-  if (command == "acknowledge") {
-    return CommandAcknowledge(arguments.value());
-  }
-  if (command == "verify") {
-    return CommandVerify(arguments.value());
-  }
-  if (command == "clear-latch") {
-    return CommandClearLatch(arguments.value());
-  }
-  if (command == "adopt-epoch") {
-    return CommandAdoptEpoch(arguments.value());
-  }
-  PrintUsage();
-  return dom::tools::Fail("unknown command '" + command + "'");
+  return dom::tools::Finish(Run(arguments.value()));
 }

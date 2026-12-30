@@ -5,6 +5,22 @@
 
 #pragma once
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+
+#include <shellapi.h>
+#endif
+
+#include <algorithm>
+#include <filesystem>
+#include <initializer_list>
+#include <utility>
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
@@ -62,18 +78,49 @@ inline Result<std::uint64_t> ParseUnsigned(const std::string& text, const char* 
   return Result<std::uint64_t>::Ok(value);
 }
 
-inline Result<Arguments> ParseArguments(int argc, char** argv) {
+/// The arguments of the process as UTF-8, which is what every path has to be.
+/// On Windows main() receives them in the code page of the machine.
+inline std::vector<std::string> ProcessArguments(int argc, char** argv) {
+#ifdef _WIN32
+  static_cast<void>(argc);
+  static_cast<void>(argv);
+  std::vector<std::string> arguments;
+  int count = 0;
+  LPWSTR* wide = CommandLineToArgvW(GetCommandLineW(), &count);
+  for (int i = 0; wide != nullptr && i < count; ++i) {
+    const int size = WideCharToMultiByte(CP_UTF8, 0, wide[i], -1, nullptr, 0, nullptr, nullptr);
+    std::string text(static_cast<std::size_t>(size > 0 ? size : 1), '\0');
+    if (size > 0) {
+      WideCharToMultiByte(CP_UTF8, 0, wide[i], -1, text.data(), size, nullptr, nullptr);
+    }
+    text.pop_back();
+    arguments.push_back(std::move(text));
+  }
+  if (wide != nullptr) {
+    LocalFree(wide);
+  }
+  return arguments;
+#else
+  return std::vector<std::string>(argv, argv + argc);
+#endif
+}
+
+/// The first token names the program or the command and is not parsed.
+inline Result<Arguments> ParseArguments(const std::vector<std::string>& tokens) {
   Arguments arguments;
-  int index = 1;
-  while (index < argc) {
-    const std::string token = argv[index];
+  std::size_t index = 1;
+  while (index < tokens.size()) {
+    const std::string& token = tokens[index];
     if (token.size() > 2 && token.compare(0, 2, "--") == 0) {
       const std::string name = token.substr(2);
-      if (index + 1 >= argc) {
+      if (index + 1 >= tokens.size() || tokens[index + 1].compare(0, 2, "--") == 0) {
         return Result<Arguments>::Err(ErrorCode::InvalidArgument,
                                       "option --" + name + " requires a value");
       }
-      arguments.options[name] = argv[index + 1];
+      if (!arguments.options.emplace(name, tokens[index + 1]).second) {
+        return Result<Arguments>::Err(ErrorCode::InvalidArgument,
+                                      "option --" + name + " is given twice");
+      }
       index += 2;
       continue;
     }
@@ -83,8 +130,27 @@ inline Result<Arguments> ParseArguments(int argc, char** argv) {
   return Result<Arguments>::Ok(std::move(arguments));
 }
 
+/// Refuses what a command does not know instead of leaving it unnoticed.
+inline Status CheckArguments(const Arguments& arguments, std::size_t positional,
+                             std::initializer_list<std::string_view> known) {
+  if (arguments.positional.size() > positional) {
+    return Status::Error(ErrorCode::InvalidArgument,
+                         "unexpected argument " + arguments.positional[positional]);
+  }
+  for (const auto& option : arguments.options) {
+    if (std::find(known.begin(), known.end(), option.first) == known.end()) {
+      return Status::Error(ErrorCode::InvalidArgument, "unknown option --" + option.first);
+    }
+  }
+  if (const auto key = arguments.Get("key"); key.has_value() && !Digest::FromHex(key.value())) {
+    return Status::Error(ErrorCode::InvalidArgument, "key must be 64 hex characters");
+  }
+  return Status::Ok();
+}
+
 inline Result<std::string> ReadWholeFile(const std::string& path) {
-  std::ifstream stream(path, std::ios::binary);
+  std::ifstream stream(std::filesystem::path(std::u8string(path.begin(), path.end())),
+                       std::ios::binary);
   if (!stream) {
     return Result<std::string>::Err(ErrorCode::NotFound, "cannot open " + path);
   }
@@ -162,6 +228,15 @@ inline int Fail(const Status& status) {
   return 2;
 }
 
+/// A command whose answer could not be written has not succeeded.
+inline int Finish(int code) {
+  std::cout.flush();
+  if (!std::cout && code == 0) {
+    std::cerr << "error: the answer could not be written\n";
+    return 2;
+  }
+  return code;
+}
 inline int Fail(const std::string& message) {
   std::cerr << "error: " << message << "\n";
   return 1;

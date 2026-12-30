@@ -251,7 +251,7 @@ DOM_TEST(durable_publication_throughput) {
            std::to_string(published == 0 ? 0 : bytes / coordinator.value()->PublishedGenerations()) +
            " elapsed-ms=" + std::to_string(static_cast<std::uint64_t>(seconds * 1000.0)) +
            " commits-per-second=" +
-           std::to_string(static_cast<std::uint64_t>(published / seconds)));
+           std::to_string(static_cast<std::uint64_t>(static_cast<double>(published) / seconds)));
   DOM_CHECK(published > 0);
   DOM_CHECK(coordinator.value()->PublishedGenerations() >= published);
 

@@ -41,13 +41,6 @@ dom::Predicate AtLeast(dom::EvidenceClass cls, const std::string& subject,
   return predicate;
 }
 
-dom::Predicate EveryRecordAtMost(dom::EvidenceClass cls, const std::string& subject,
-                                 const std::string& metric, dom::Scalar threshold) {
-  dom::Predicate predicate = AtMost(cls, subject, metric, threshold, true);
-  predicate.aggregation = dom::Aggregation::All;
-  return predicate;
-}
-
 dom::RestrictionRule Restrict(std::uint64_t id, const std::string& service,
                               dom::RestrictionKind kind, dom::Scalar allowance) {
   dom::RestrictionRule rule;
@@ -100,7 +93,6 @@ dom::PolicyDocument BuildPolicy() {
   const dom::Scalar severity_major = dom::Scalar::Code(2);
   const dom::Scalar severity_critical = dom::Scalar::Code(3);
   const dom::Scalar ratio_full = dom::Scalar(dom::Unit::MilliRatio, 1000);
-  const dom::Scalar ratio_half = dom::Scalar(dom::Unit::MilliRatio, 500);
 
   dom::ModeDefinition nominal =
       MakeMode(1, "facility.nominal", dom::OperatingClass::Nominal, dom::LatchMode::None, 0, 60000);

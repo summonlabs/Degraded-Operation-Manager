@@ -219,7 +219,8 @@ inputs always produce the same digests.
    `max_recovery_step`.
 7. **Indeterminate.** If the declared recovery evidence is not fresh, the posture
    becomes indeterminate instead of relaxing, and the restrictions already in
-   force are retained.
+   force are retained. Once that evidence is fresh again the retained mode
+   governs as before.
 8. **Explanation.** Every decision carries a canonical reason trace: ordered,
    de-duplicated reason codes naming the evidence, criteria, latch, dwell, hold
    or fencing condition that produced it.
@@ -291,7 +292,8 @@ Recovery loads the newest snapshot that verifies completely. A snapshot file
 that exists but does not verify is refused — the store never silently falls back
 to an older generation and never applies part of one. Unpublished intents are
 recorded as abandoned, a missing commit marker is repaired, staged files are
-removed, and a torn journal tail is truncated and reported. When the previous
+removed, and a torn journal tail (short, or never written and full of zeros) is
+truncated and reported. When the previous
 generation is retained, its digest must match the chain digest recorded in the
 newest header, so a swapped or edited older file is detected.
 
@@ -375,15 +377,19 @@ target.
 | `dom_test_concurrency` | four threads of evaluations producing one contiguous deterministic sequence with no skipped or duplicated generation, six threads sending the identical request publishing exactly one generation and replaying the rest, a reader thread observing monotonically non-decreasing sequences while writers commit |
 | `dom_test_multiprocess` | a second real process refused while the holder lives, abrupt holder death releasing the kernel lock, the successor required to adopt a new epoch before any mutation, a real process killed at each of the five publication boundaries recovering to a whole generation (stages 0–2 recover the previous generation, stages 3–4 recover the new one; stage 2 reports a discarded unpublished intent, stage 3 a repaired commit marker), and authority from the previous epoch fenced after recovery |
 | `dom_test_integration` | the full lifecycle (decision → authorization → acknowledgement → verified effect → superseded binding), idempotent replay and conflicting key reuse, stale envelope refusals, authorization bounds, latch clear requiring cause digest, authority and fresh evidence, bounded ordered history, reopen keeping the mode and requiring adoption |
+| `test_contract_engine` | the maximum and minimum of several records in every order, counts over another unit, the end of an indeterminate posture, the cause of a new latch, a latch that stays while a stricter mode is due |
+| `test_contract_authority` | a retry returns the authorization, decision, verification or latch clear it made, one key names one request, an authorization carries the restrictions of its decision |
+| `test_contract_store` | interrupted journal creation, zero-filled and half-written tails, abandoned intents reported once, opens that must not create, changed current directories |
+| `test_contract_tool` | malformed keys, unknown and repeated options, paths with any letter, answers that cannot be written, an authority holder that survives a malformed command |
 | `dom_test_scale` | the measured workloads in section 7.4 |
 
 ### 7.2 Configurations
 
 | Configuration | Result |
 | --- | --- |
-| Release | 9 of 9 suites pass, zero first-party warnings |
-| Debug | 9 of 9 suites pass, zero first-party warnings |
-| AddressSanitizer (Release with debug information) | 9 of 9 suites pass, no sanitizer report |
+| Release | 13 of 13 suites pass, zero first-party warnings |
+| Debug | 13 of 13 suites pass, zero first-party warnings |
+| AddressSanitizer (Release with debug information) | 13 of 13 suites pass, no sanitizer report |
 
 ### 7.3 Static analysis
 

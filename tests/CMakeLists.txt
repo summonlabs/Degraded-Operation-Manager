@@ -41,3 +41,21 @@ add_executable(dom_test_child dom_test_child.cpp)
 target_link_libraries(dom_test_child PRIVATE dom_testkit)
 dom_apply_warnings(dom_test_child)
 dom_apply_sanitizers(dom_test_child)
+
+# One program for each group of promises the README makes.
+foreach(subject IN ITEMS engine authority store tool)
+  if(subject STREQUAL "tool" AND NOT TARGET dom_cli)
+    continue()
+  endif()
+  add_executable(test_contract_${subject} contract/test_contract_${subject}.cpp)
+  target_link_libraries(test_contract_${subject} PRIVATE dom_testkit)
+  dom_apply_warnings(test_contract_${subject})
+  dom_apply_sanitizers(test_contract_${subject})
+  if(subject STREQUAL "tool")
+    target_compile_definitions(test_contract_${subject} PRIVATE
+      DOM_CLI_PATH="$<TARGET_FILE:dom_cli>"
+      DOM_AUTHORITY_PATH="$<TARGET_FILE:dom_authority>")
+    add_dependencies(test_contract_${subject} dom_cli dom_authority)
+  endif()
+  add_test(NAME dom_contract_${subject} COMMAND test_contract_${subject})
+endforeach()

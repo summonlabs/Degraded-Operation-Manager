@@ -76,15 +76,19 @@ void ExpectErr(const Status& status, ErrorCode code, const char* expression, con
 
 int RunAll(int argc, char** argv) {
   std::string filter;
+  std::string only;
   for (int i = 1; i < argc; ++i) {
     const std::string argument = argv[i];
     if (argument == "--filter" && i + 1 < argc) {
       filter = argv[++i];
+    } else if (argument == "--case" && i + 1 < argc) {
+      only = argv[++i];
     }
   }
   std::size_t executed = 0;
   for (const TestCase& test : Cases()) {
-    if (!filter.empty() && test.name.find(filter) == std::string::npos) {
+    if ((!only.empty() && test.name != only) ||
+        (!filter.empty() && test.name.find(filter) == std::string::npos)) {
       continue;
     }
     ++executed;

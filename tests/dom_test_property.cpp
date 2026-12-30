@@ -283,7 +283,8 @@ DOM_TEST(durable_authority_survives_repeated_restarts) {
     now += 100000;
 
     auto options_coordinator =
-        dom::test::MakeCoordinatorOptions(directory.value().path(), policy, 5000 + cycle);
+        dom::test::MakeCoordinatorOptions(directory.value().path(), policy,
+                                          static_cast<std::uint64_t>(5000 + cycle));
     auto coordinator = Coordinator::Open(options_coordinator);
     DOM_CHECK_OK(coordinator);
     auto status = coordinator.value()->GetStatus();
@@ -291,7 +292,7 @@ DOM_TEST(durable_authority_survives_repeated_restarts) {
     if (!status.value().epoch_adopted) {
       AdoptEpochRequest adopt;
       adopt.expected_epoch = status.value().epoch;
-      adopt.new_incarnation = Incarnation::FromValue(9000 + cycle);
+      adopt.new_incarnation = Incarnation::FromValue(static_cast<std::uint64_t>(9000 + cycle));
       adopt.authority_reference = "property-test";
       DOM_CHECK_OK(coordinator.value()->AdoptEpoch(adopt));
       status = coordinator.value()->GetStatus();

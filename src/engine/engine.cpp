@@ -420,8 +420,10 @@ Result<EvaluationOutcome> EvaluateMode(const EvaluationInputs& inputs) {
   outcome.decision.decided_at_ms = context.now_ms;
   outcome.decision.tick = context.tick;
   outcome.decision.previous_decision_digest = committed.last_decision_digest;
-  outcome.recovery_preconditions_ok =
-      recovery_gate_ok && current_criteria.exit_satisfied && dwell_ok && descent_target != nullptr;
+  // Nothing recovers while a more restrictive mode is due.
+  outcome.recovery_preconditions_ok = escalation_target == nullptr && recovery_gate_ok &&
+                                      current_criteria.exit_satisfied && dwell_ok &&
+                                      descent_target != nullptr;
 
   if (outcome.recovery_preconditions_ok) {
     outcome.next.has_recovery_hold = true;
@@ -452,7 +454,31 @@ Result<EvaluationOutcome> EvaluateMode(const EvaluationInputs& inputs) {
     latch_blocks = latch_mode != LatchMode::UntilRecoveryPermitted;
   }
 
-  if (escalation_target != nullptr) {
+  if (latch_clear_requested && latched) {
+    // An explicit clear never changes the mode: it either releases the latch or
+    // is refused with the exact reasons, including unusable evidence.
+    if (!recovery_gate_ok) {
+      AddGateReasons(trace, recovery_blockers);
+    } else {
+      AddGateReasons(trace, escalation_blockers);
+    }
+    outcome.decision.verdict = Verdict::Hold;
+    outcome.decision.mode = committed.mode;
+    outcome.decision.posture = committed.posture;
+    if (outcome.recovery_preconditions_ok) {
+      outcome.next.latch = LatchState();
+      outcome.latch_cleared = true;
+      AddModeReason(trace, ReasonCode::LatchCleared, current,
+                    "explicit latch clear accepted; the mode itself is unchanged until the "
+                    "next evaluation");
+    } else {
+      AddModeReason(trace, ReasonCode::LatchClearRefused, current,
+                    escalation_target != nullptr
+                        ? "a more restrictive mode is due, so the latch stays in force"
+                        : "recovery preconditions do not hold, so the latch stays in force");
+    }
+    outcome.restrictions = RestrictionsForMode(policy, current);
+  } else if (escalation_target != nullptr) {
     // Escalation proceeds on whatever fresh evidence satisfies the entry
     // criteria, but the trace still names every declared escalation
     // requirement that was not fresh when the decision was made.
@@ -475,6 +501,8 @@ Result<EvaluationOutcome> EvaluateMode(const EvaluationInputs& inputs) {
                       "latch released because a more restrictive mode superseded it");
       }
     } else {
+      // The decision made here is the cause; an earlier latch is over.
+      outcome.next.latch = LatchState();
       outcome.next.latch.latched = true;
       outcome.next.latch.mode = target.id;
       outcome.next.latch.latched_at_ms = context.now_ms;
@@ -483,28 +511,6 @@ Result<EvaluationOutcome> EvaluateMode(const EvaluationInputs& inputs) {
                   "entry criteria are satisfied for a more restrictive mode");
     AddCriterionReasons(trace, target, true, criteria_for(target).entry);
     outcome.restrictions = RestrictionsForMode(policy, target);
-  } else if (latch_clear_requested && latched) {
-    // An explicit clear never changes the mode: it either releases the latch or
-    // is refused with the exact reasons, including unusable evidence.
-    if (!recovery_gate_ok) {
-      AddGateReasons(trace, recovery_blockers);
-    } else {
-      AddGateReasons(trace, escalation_blockers);
-    }
-    outcome.decision.verdict = Verdict::Hold;
-    outcome.decision.mode = committed.mode;
-    outcome.decision.posture = committed.posture;
-    if (outcome.recovery_preconditions_ok) {
-      outcome.next.latch = LatchState();
-      outcome.latch_cleared = true;
-      AddModeReason(trace, ReasonCode::LatchCleared, current,
-                    "explicit latch clear accepted; the mode itself is unchanged until the "
-                    "next evaluation");
-    } else {
-      AddModeReason(trace, ReasonCode::LatchClearRefused, current,
-                    "recovery preconditions do not hold, so the latch stays in force");
-    }
-    outcome.restrictions = RestrictionsForMode(policy, current);
   } else if (!recovery_gate_ok) {
     AddGateReasons(trace, recovery_blockers);
     if (IsIndeterminate(committed.posture)) {
@@ -563,6 +569,7 @@ Result<EvaluationOutcome> EvaluateMode(const EvaluationInputs& inputs) {
         }
         outcome.next.latch = LatchState();
       } else {
+        outcome.next.latch = LatchState();
         outcome.next.latch.latched = true;
         outcome.next.latch.mode = target.id;
         outcome.next.latch.latched_at_ms = context.now_ms;
@@ -571,7 +578,14 @@ Result<EvaluationOutcome> EvaluateMode(const EvaluationInputs& inputs) {
     } else {
       outcome.decision.verdict = Verdict::Hold;
       outcome.decision.mode = committed.mode;
-      outcome.decision.posture = committed.posture;
+      // Every declared recovery requirement is fresh here, so the retained mode
+      // is justified again and an indeterminate posture ends.
+      outcome.decision.posture = PostureOf(current.cls);
+      outcome.next.posture = outcome.decision.posture;
+      if (IsIndeterminate(committed.posture)) {
+        AddModeReason(trace, ReasonCode::EvidenceFresh, current,
+                      "declared recovery evidence is fresh again; the retained mode governs");
+      }
       if (!current_criteria.exit_satisfied) {
         AddCriterionReasons(trace, current, false, current_criteria.exit);
         AddModeReason(trace, ReasonCode::Held, current, "exit criteria are not satisfied");

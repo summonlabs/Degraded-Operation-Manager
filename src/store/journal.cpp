@@ -119,6 +119,12 @@ Result<JournalScan> ScanJournal(std::span<const std::uint8_t> bytes) {
   if (ReadU16(bytes, 10) != 0) {
     return Result<JournalScan>::Err(ErrorCode::Corrupt, "journal reserved field is not zero");
   }
+  // What an interrupted append leaves is not always short: the file may have its
+  // full length while the end was never written and reads as zeros.
+  std::size_t written = bytes.size();
+  while (written > 0 && bytes[written - 1] == 0) {
+    --written;
+  }
   std::size_t offset = kHeaderSize;
   while (offset < bytes.size()) {
     const std::size_t remaining = bytes.size() - offset;
@@ -127,6 +133,10 @@ Result<JournalScan> ScanJournal(std::span<const std::uint8_t> bytes) {
       break;
     }
     const std::uint8_t raw_kind = bytes[offset];
+    if (written <= offset) {
+      scan.torn_tail = true;
+      break;
+    }
     if (raw_kind < 1 || raw_kind > 3) {
       return Result<JournalScan>::Err(ErrorCode::Corrupt, "journal record kind is not known");
     }
@@ -144,6 +154,11 @@ Result<JournalScan> ScanJournal(std::span<const std::uint8_t> bytes) {
     if (std::memcmp(recorded_digest.bytes().data(), bytes.data() + offset + record_size -
                                                           Digest::kBytes,
                     Digest::kBytes) != 0) {
+      if (written <= offset + record_size) {
+        // The last record was never written completely.
+        scan.torn_tail = true;
+        break;
+      }
       return Result<JournalScan>::Err(ErrorCode::Corrupt,
                                       "journal record digest does not verify");
     }
@@ -172,14 +187,30 @@ Status AppendJournalRecord(const std::string& path, const JournalRecord& record)
   if (!exists) {
     return exists.status();
   }
-  if (!exists.value()) {
+  std::uint64_t length = 0;
+  if (exists.value()) {
+    const Result<std::uint64_t> size = FileSize(path);
+    if (!size) {
+      return size.status();
+    }
+    length = size.value();
+  }
+  // A journal whose creation was interrupted exists and is empty.
+  if (length == 0) {
     const std::vector<std::uint8_t> header = EncodeJournalHeader();
     Status status = WriteFileFlushed(path, header);
     if (!status.ok()) {
       return status;
     }
+    length = header.size();
   }
-  return AppendFileFlushed(path, encoded.value());
+  const Status appended = AppendFileFlushed(path, encoded.value());
+  if (!appended.ok()) {
+    // Part of a record in front of the next one would make the journal
+    // unreadable, so what was written of it is taken back.
+    static_cast<void>(TruncateFile(path, length));
+  }
+  return appended;
 }
 
 }  // namespace dom::internal

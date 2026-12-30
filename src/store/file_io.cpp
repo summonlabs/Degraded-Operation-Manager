@@ -86,7 +86,7 @@ Status WriteAll(HANDLE handle, std::span<const std::uint8_t> bytes) {
 }
 
 #else
-
+namespace {
 std::string LastErrorMessage(const char* what) {
   return std::string(what) + " failed with errno " + std::to_string(errno);
 }
@@ -103,7 +103,52 @@ std::string JoinPath(const std::string& directory, const std::string& name) {
   if (last == '\\' || last == '/') {
     return directory + name;
   }
+#ifdef _WIN32
   return directory + "\\" + name;
+#else
+  return directory + "/" + name;
+#endif
+}
+
+Result<std::string> AbsolutePath(const std::string& path) {
+#ifdef _WIN32
+  const int size = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path.c_str(),
+                                       static_cast<int>(path.size()), nullptr, 0);
+  if (size <= 0) {
+    return Result<std::string>::Err(ErrorCode::InvalidArgument, "path is not valid UTF-8");
+  }
+  std::wstring wide(static_cast<std::size_t>(size), L'\0');
+  MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path.c_str(), static_cast<int>(path.size()),
+                      wide.data(), size);
+  if (wide.rfind(L"\\\\?\\", 0) == 0) {
+    return Result<std::string>::Ok(path);
+  }
+  const DWORD needed = GetFullPathNameW(wide.c_str(), 0, nullptr, nullptr);
+  std::wstring full(static_cast<std::size_t>(needed), L'\0');
+  const DWORD written =
+      needed == 0 ? 0 : GetFullPathNameW(wide.c_str(), needed, full.data(), nullptr);
+  if (written == 0 || written >= needed) {
+    return Result<std::string>::Err(ErrorCode::IoError, LastErrorMessage("GetFullPathNameW"));
+  }
+  full.resize(written);
+  const int bytes = WideCharToMultiByte(CP_UTF8, 0, full.c_str(), static_cast<int>(full.size()),
+                                        nullptr, 0, nullptr, nullptr);
+  std::string result(static_cast<std::size_t>(bytes > 0 ? bytes : 0), '\0');
+  if (bytes <= 0 || WideCharToMultiByte(CP_UTF8, 0, full.c_str(), static_cast<int>(full.size()),
+                                        result.data(), bytes, nullptr, nullptr) != bytes) {
+    return Result<std::string>::Err(ErrorCode::IoError, LastErrorMessage("WideCharToMultiByte"));
+  }
+  return Result<std::string>::Ok(std::move(result));
+#else
+  if (!path.empty() && path.front() == '/') {
+    return Result<std::string>::Ok(path);
+  }
+  std::vector<char> buffer(65536);
+  if (::getcwd(buffer.data(), buffer.size()) == nullptr) {
+    return Result<std::string>::Err(ErrorCode::IoError, LastErrorMessage("getcwd"));
+  }
+  return Result<std::string>::Ok(JoinPath(buffer.data(), path));
+#endif
 }
 
 std::string SnapshotFileName(StateSequence sequence) {

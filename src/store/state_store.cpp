@@ -19,6 +19,8 @@
 
 #include <algorithm>
 #include <cstring>
+#include <set>
+#include <utility>
 #include <memory>
 #include <string>
 #include <vector>
@@ -139,7 +141,12 @@ Result<std::unique_ptr<StateStore>> StateStore::Open(const StoreOptions& options
         "idempotency capacity must be between 1 and the supported bound");
   }
 
-  const Result<bool> directory_exists = internal::DirectoryExists(options.directory);
+  const Result<std::string> absolute = internal::AbsolutePath(options.directory);
+  if (!absolute) {
+    return Result<std::unique_ptr<StateStore>>::Err(absolute.status());
+  }
+  const std::string& directory = absolute.value();
+  const Result<bool> directory_exists = internal::DirectoryExists(directory);
   if (!directory_exists) {
     return Result<std::unique_ptr<StateStore>>::Err(directory_exists.status());
   }
@@ -148,28 +155,44 @@ Result<std::unique_ptr<StateStore>> StateStore::Open(const StoreOptions& options
       return Result<std::unique_ptr<StateStore>>::Err(
           ErrorCode::NotFound, "store directory does not exist and creation was not requested");
     }
-    const Status created = internal::EnsureDirectory(options.directory);
+    const Status created = internal::EnsureDirectory(directory);
     if (!created.ok()) {
       return Result<std::unique_ptr<StateStore>>::Err(created);
+    }
+  } else if (!options.create_if_missing) {
+    // A directory that holds nothing of a store is not turned into one.
+    auto present = internal::ListDirectory(directory);
+    if (!present) {
+      return Result<std::unique_ptr<StateStore>>::Err(present.status());
+    }
+    const bool is_store =
+        std::any_of(present.value().begin(), present.value().end(), [](const std::string& name) {
+          StateSequence sequence;
+          return name == internal::kLockFileName || name == internal::kJournalFileName ||
+                 internal::ParseSnapshotFileName(name, sequence);
+        });
+    if (!is_store) {
+      return Result<std::unique_ptr<StateStore>>::Err(
+          ErrorCode::NotFound, "the directory holds no store and creation was not requested");
     }
   }
 
   const std::string lock_path =
-      internal::JoinPath(options.directory, internal::kLockFileName);
+      internal::JoinPath(directory, internal::kLockFileName);
   auto lock = StoreLock::Acquire(lock_path);
   if (!lock) {
     return Result<std::unique_ptr<StateStore>>::Err(lock.status());
   }
 
   std::unique_ptr<StateStore> store(new StateStore());
-  store->directory_ = options.directory;
+  store->directory_ = directory;
   store->lock_ = std::move(lock.value());
   store->history_capacity_ = options.history_capacity;
   store->record_capacity_ = options.record_capacity;
   store->idempotency_capacity_ = options.idempotency_capacity;
   store->commit_observer_ = options.commit_observer;
 
-  auto names = internal::ListDirectory(options.directory);
+  auto names = internal::ListDirectory(directory);
   if (!names) {
     return Result<std::unique_ptr<StateStore>>::Err(names.status());
   }
@@ -183,7 +206,7 @@ Result<std::unique_ptr<StateStore>> StateStore::Open(const StoreOptions& options
     }
     if (EndsWith(name, internal::kStagedSuffix)) {
       // A staged file is never authoritative: it is removed and reported.
-      const Status removed = internal::RemoveFile(internal::JoinPath(options.directory, name));
+      const Status removed = internal::RemoveFile(internal::JoinPath(directory, name));
       if (removed.ok()) {
         ++stray_files;
       }
@@ -202,7 +225,7 @@ Result<std::unique_ptr<StateStore>> StateStore::Open(const StoreOptions& options
     report.detail = "no published generation exists yet";
   } else {
     const std::string path =
-        internal::JoinPath(options.directory, internal::SnapshotFileName(snapshots.front()));
+        internal::JoinPath(directory, internal::SnapshotFileName(snapshots.front()));
     auto bytes = internal::ReadFileBytes(path);
     if (!bytes) {
       return Result<std::unique_ptr<StateStore>>::Err(bytes.status());
@@ -218,7 +241,7 @@ Result<std::unique_ptr<StateStore>> StateStore::Open(const StoreOptions& options
 
     if (snapshots.size() >= 2 && snapshots[0].value() == snapshots[1].value() + 1) {
       const std::string previous_path = internal::JoinPath(
-          options.directory, internal::SnapshotFileName(snapshots[1]));
+          directory, internal::SnapshotFileName(snapshots[1]));
       auto previous_bytes = internal::ReadFileBytes(previous_path);
       if (!previous_bytes) {
         return Result<std::unique_ptr<StateStore>>::Err(previous_bytes.status());
@@ -242,7 +265,7 @@ Result<std::unique_ptr<StateStore>> StateStore::Open(const StoreOptions& options
   }
 
   const std::string journal_path =
-      internal::JoinPath(options.directory, internal::kJournalFileName);
+      internal::JoinPath(directory, internal::kJournalFileName);
   const Result<bool> journal_exists = internal::FileExists(journal_path);
   if (!journal_exists) {
     return Result<std::unique_ptr<StateStore>>::Err(journal_exists.status());
@@ -279,10 +302,19 @@ Result<std::unique_ptr<StateStore>> StateStore::Open(const StoreOptions& options
         committed_for_loaded = true;
       }
     }
-    for (const internal::JournalRecord& record : scan.value().records) {
-      if (record.kind != internal::JournalRecordKind::Intent) {
-        continue;
+    // An intent that an earlier open has recorded as abandoned is settled.
+    std::set<std::pair<StateSequence, Digest>> settled;
+    std::vector<internal::JournalRecord> unsettled;
+    for (auto it = scan.value().records.rbegin(); it != scan.value().records.rend(); ++it) {
+      if (it->kind == internal::JournalRecordKind::Abandoned) {
+        settled.emplace(it->sequence, it->digest);
+      } else if (it->kind == internal::JournalRecordKind::Intent &&
+                 settled.count({it->sequence, it->digest}) == 0) {
+        unsettled.push_back(*it);
       }
+    }
+    std::reverse(unsettled.begin(), unsettled.end());
+    for (const internal::JournalRecord& record : unsettled) {
       if (record.sequence > state.sequence) {
         internal::JournalRecord abandoned;
         abandoned.kind = internal::JournalRecordKind::Abandoned;
@@ -326,7 +358,7 @@ Result<std::unique_ptr<StateStore>> StateStore::Open(const StoreOptions& options
 
   store->state_ = std::move(state);
   store->recovery_ = std::move(report);
-  CompactJournalIfLong(options.directory, store->state_);
+  CompactJournalIfLong(directory, store->state_);
 
   // Retain only the newest generations so the store does not grow without
   // bound; older files are deleted on a best-effort basis.
@@ -340,7 +372,7 @@ Result<std::unique_ptr<StateStore>> StateStore::Open(const StoreOptions& options
   std::sort(retained.begin(), retained.end(),
             [](StateSequence a, StateSequence b) { return b < a; });
   for (std::size_t i = kRetainedSnapshots; i < retained.size(); ++i) {
-    internal::RemoveFile(internal::JoinPath(options.directory,
+    internal::RemoveFile(internal::JoinPath(directory,
                                             internal::SnapshotFileName(retained[i])));
   }
 

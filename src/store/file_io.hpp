@@ -45,6 +45,10 @@ Result<std::vector<std::string>> ListDirectory(const std::string& path);
 
 std::string JoinPath(const std::string& directory, const std::string& name);
 
+/// The whole path, without "." and ".." and doubled separators. A store keeps it,
+/// so that it stays in its directory when the process changes the current one.
+Result<std::string> AbsolutePath(const std::string& path);
+
 #ifdef _WIN32
 /// Converts a UTF-8 path to UTF-16 with the extended-length prefix applied to
 /// absolute paths. Returns an empty string when the input is not valid UTF-8.

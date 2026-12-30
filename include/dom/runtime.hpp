@@ -51,6 +51,9 @@ struct EvaluationRequest {
 };
 
 struct DecisionOutcome {
+  /// On a replay this is the decision the request made. When a later decision
+  /// has superseded it, it carries what the history keeps: sequence, mode,
+  /// posture, verdict and instant, and a trace that names its digest.
   ModeDecision decision;
   CommittedView committed;
   RestrictionSet restrictions;
@@ -211,12 +214,13 @@ class Coordinator {
   /// Ok(entry) when it identifies the same already-committed request, and an
   /// error when the key was reused for a different request.
   Result<IdempotencyEntry*> LookupReplay(const Digest& key, const Digest& request_digest,
-                                         OperationKind operation);
+                                         const Digest& released_digest, OperationKind operation);
   Status EnforceEnvelope(const RequestEnvelope& envelope) const;
   /// Publishes one generation after enforcing the configured bounds.
   Status Commit(PersistedState next);
   /// Restriction set in force for the current committed posture.
   RestrictionSet CurrentRestrictions() const;
+  RestrictionSet RestrictionsInForce(ModeId mode, Posture posture) const;
   void TrimBounded(PersistedState& state) const;
 
   std::unique_ptr<StateStore> store_;

@@ -83,7 +83,7 @@ DOM_TEST(policy_binary_decoder_refuses_truncation_at_every_boundary) {
     DOM_CHECK(!decoded.has_value());
   }
   auto with_trailing = bytes;
-  with_trailing.push_back(0x5A);
+  with_trailing.resize(with_trailing.size() + 1, 0x5A);
   DOM_CHECK_ERR(DecodePolicyBinary(with_trailing), ErrorCode::DecodeError);
 
   auto wrong_version = bytes;
@@ -102,7 +102,7 @@ DOM_TEST(evidence_binary_decoder_refuses_truncation_at_every_boundary) {
     DOM_CHECK(!decoded.has_value());
   }
   auto with_trailing = bytes;
-  with_trailing.push_back(0x01);
+  with_trailing.resize(with_trailing.size() + 1, 0x01);
   DOM_CHECK_ERR(DecodeEvidenceBinary(with_trailing), ErrorCode::DecodeError);
 }
 

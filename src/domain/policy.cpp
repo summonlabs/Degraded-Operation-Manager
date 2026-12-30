@@ -431,13 +431,14 @@ PredicateOutcome EvaluatePredicate(const Predicate& predicate, const EvidenceVie
     }
     switch (predicate.aggregation) {
       case Aggregation::Maximum:
-        if (!has_aggregate || comparison.value() > 0) {
+        // The largest record, whatever the threshold is.
+        if (!has_aggregate || posture->value.value() > aggregate.value()) {
           aggregate = posture->value;
           has_aggregate = true;
         }
         break;
       case Aggregation::Minimum:
-        if (!has_aggregate || comparison.value() < 0) {
+        if (!has_aggregate || posture->value.value() < aggregate.value()) {
           aggregate = posture->value;
           has_aggregate = true;
         }
@@ -472,7 +473,9 @@ PredicateOutcome EvaluatePredicate(const Predicate& predicate, const EvidenceVie
         return outcome;
       }
       outcome.resolvable = true;
-      outcome.satisfied = CompareSatisfies(predicate.comparator, comparison.value());
+      // A record of another unit was not compared, so the count proves nothing.
+      outcome.satisfied =
+          !unit_mismatch && CompareSatisfies(predicate.comparator, comparison.value());
       outcome.detail = "counted " + std::to_string(matched) + " matching records";
       return outcome;
     }

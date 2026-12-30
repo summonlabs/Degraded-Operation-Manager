@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -754,8 +755,9 @@ DOM_TEST(policy_text_loaded_from_disk_is_the_same_document) {
   DOM_CHECK_OK(dom::test::WriteTextFile(path, PolicyText(policy)));
 
   std::ifstream stream(path);
-  const std::string text((std::istreambuf_iterator<char>(stream)),
-                         std::istreambuf_iterator<char>());
+  std::ostringstream content;
+  content << stream.rdbuf();
+  const std::string text = content.str();
   auto decoded = DecodePolicyText(text);
   DOM_CHECK_OK(decoded);
   DOM_CHECK_EQ(PolicyDigest(decoded.value()), PolicyDigest(policy));

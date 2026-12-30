@@ -43,6 +43,10 @@
 
 #include "dom/runtime.hpp"
 
+#include <array>
+#include <initializer_list>
+#include <span>
+#include <string_view>
 #include <algorithm>
 #include <string>
 #include <utility>
@@ -90,6 +94,33 @@ Digest RequestDigest(OperationKind operation, const RequestEnvelope& envelope, I
     return Digest::Zero();
   }
   return Sha256::Of(writer.bytes());
+}
+
+/// Digest of the parts of a request that its numbers do not carry. Every part
+/// is length prefixed, so two different requests never share it.
+Digest PartsDigest(std::uint64_t number, std::initializer_list<std::string_view> parts) {
+  Sha256 hasher;
+  const auto put = [&hasher](std::uint64_t value) {
+    std::array<std::uint8_t, 8> bytes{};
+    for (std::size_t i = 0; i < bytes.size(); ++i) {
+      bytes[i] = static_cast<std::uint8_t>((value >> (8u * i)) & 0xFFu);
+    }
+    hasher.Update(std::span<const std::uint8_t>(bytes));
+  };
+  put(number);
+  for (const std::string_view part : parts) {
+    put(static_cast<std::uint64_t>(part.size()));
+    hasher.Update(part);
+  }
+  return hasher.Finish();
+}
+
+/// Binds the digest release 1.0.0 recorded to the parts it left out.
+Digest Complete(const Digest& released, const Digest& parts) {
+  Sha256 hasher;
+  hasher.Update(released.span());
+  hasher.Update(parts.span());
+  return hasher.Finish();
 }
 
 }  // namespace
@@ -206,13 +237,16 @@ Result<std::unique_ptr<Coordinator>> Coordinator::Open(const CoordinatorOptions&
 
 Result<IdempotencyEntry*> Coordinator::LookupReplay(const Digest& key,
                                                     const Digest& request_digest,
+                                                    const Digest& released_digest,
                                                     OperationKind operation) {
   const PersistedState& state = store_->state();
   for (const IdempotencyEntry& entry : state.idempotency) {
     if (!(entry.key == key)) {
       continue;
     }
-    if (entry.operation != operation || !(entry.request_digest == request_digest)) {
+    // Entries of release 1.0.0 carry the shorter digest and are still honoured.
+    if (entry.operation != operation || !(entry.request_digest == request_digest ||
+                                          entry.request_digest == released_digest)) {
       return Result<IdempotencyEntry*>::Err(
           ErrorCode::Conflict,
           "the idempotency key was already used for a different request");
@@ -262,7 +296,7 @@ Result<DecisionOutcome> Coordinator::Evaluate(const EvaluationRequest& request) 
   const Digest request_digest = RequestDigest(
       OperationKind::Evaluate, request.envelope, request.context.now_ms, request.context.tick,
       request.evidence.digest(), Digest::Zero(), request.evidence.revision().value());
-  auto replay = LookupReplay(request.envelope.idempotency_key, request_digest,
+  auto replay = LookupReplay(request.envelope.idempotency_key, request_digest, request_digest,
                              OperationKind::Evaluate);
   if (!replay) {
     return Result<DecisionOutcome>::Err(replay.status());
@@ -270,9 +304,36 @@ Result<DecisionOutcome> Coordinator::Evaluate(const EvaluationRequest& request) 
   if (replay.value() != nullptr) {
     DecisionOutcome outcome;
     const PersistedState& state = store_->state();
-    outcome.decision = state.last_decision;
     outcome.committed = state.committed;
-    outcome.restrictions = CurrentRestrictions();
+    const Digest& recorded = replay.value()->result_digest;
+    if (state.last_decision.digest() == recorded) {
+      outcome.decision = state.last_decision;
+    } else {
+      // A later decision is in force. The answer is still the one this request
+      // was given, never the later one.
+      const auto kept = std::find_if(
+          state.history.begin(), state.history.end(),
+          [&recorded](const HistoryEntry& entry) { return entry.decision_digest == recorded; });
+      if (kept == state.history.end()) {
+        return Result<DecisionOutcome>::Err(
+            ErrorCode::Fenced,
+            "the request was committed as state sequence " +
+                replay.value()->resulting_sequence.ToString() +
+                "; its decision is superseded and no longer retained");
+      }
+      outcome.decision.sequence = kept->decision_sequence;
+      outcome.decision.mode = kept->mode;
+      outcome.decision.posture = kept->posture;
+      outcome.decision.verdict = kept->verdict;
+      outcome.decision.decided_at_ms = kept->decided_at_ms;
+      Reason reason;
+      reason.code = ReasonCode::IdempotentReplay;
+      reason.mode = kept->mode;
+      reason.detail = "superseded decision " + recorded.ToHex();
+      outcome.decision.trace.Add(std::move(reason));
+      outcome.decision.trace.Canonicalize();
+    }
+    outcome.restrictions = RestrictionsInForce(outcome.decision.mode, outcome.decision.posture);
     outcome.state_changed = false;
     outcome.replayed = true;
     outcome.state_sequence = replay.value()->resulting_sequence;
@@ -300,7 +361,13 @@ Result<DecisionOutcome> Coordinator::Evaluate(const EvaluationRequest& request) 
   outcome.decision = evaluation.decision;
   outcome.replayed = false;
 
-  if (!evaluation.changed) {
+  // Another policy can give the same mode other restrictions. They need a
+  // decision of their own before anybody may be authorized to apply them.
+  const ModeDecision& in_force = store_->state().last_decision;
+  const bool restrictions_changed =
+      !in_force.sequence.IsZero() &&
+      !(in_force.restrictions_digest == evaluation.decision.restrictions_digest);
+  if (!evaluation.changed && !restrictions_changed) {
     // Nothing authoritative changed: no generation is published, and the
     // decision is an uncommitted evaluation result with sequence zero.
     outcome.state_changed = false;
@@ -365,13 +432,17 @@ Result<DecisionOutcome> Coordinator::Evaluate(const EvaluationRequest& request) 
 }
 
 RestrictionSet Coordinator::CurrentRestrictions() const {
-  const PersistedState& state = store_->state();
-  const auto mode = FindMode(policy_, state.committed.mode);
+  const CommittedView& committed = store_->state().committed;
+  return RestrictionsInForce(committed.mode, committed.posture);
+}
+
+RestrictionSet Coordinator::RestrictionsInForce(ModeId mode_id, Posture posture) const {
+  const auto mode = FindMode(policy_, mode_id);
   if (!mode) {
     return RestrictionSet();
   }
   RestrictionSet restrictions = RestrictionsForMode(policy_, *mode.value());
-  if (IsIndeterminate(state.committed.posture)) {
+  if (IsIndeterminate(posture)) {
     RestrictionSet extra;
     extra.rules = policy_.indeterminate_restrictions;
     std::sort(extra.rules.begin(), extra.rules.end(),
@@ -399,7 +470,7 @@ Result<AuthorizationOutcome> Coordinator::Authorize(const AuthorizationRequest& 
   const Digest request_digest =
       RequestDigest(OperationKind::Authorize, request.envelope, request.now_ms, Tick(),
                     Digest::Zero(), Digest::Zero(), request.ttl_ms.value());
-  auto replay = LookupReplay(request.envelope.idempotency_key, request_digest,
+  auto replay = LookupReplay(request.envelope.idempotency_key, request_digest, request_digest,
                              OperationKind::Authorize);
   if (!replay) {
     return Result<AuthorizationOutcome>::Err(replay.status());
@@ -407,9 +478,19 @@ Result<AuthorizationOutcome> Coordinator::Authorize(const AuthorizationRequest& 
   if (replay.value() != nullptr) {
     AuthorizationOutcome outcome;
     const PersistedState& state = store_->state();
-    if (!state.authorizations.empty()) {
-      outcome.authorization = state.authorizations.back();
+    // The authorization this request was given, which need not be the newest.
+    const Digest& recorded = replay.value()->result_digest;
+    const auto issued = std::find_if(state.authorizations.begin(), state.authorizations.end(),
+                                     [&recorded](const RestrictionAuthorization& candidate) {
+                                       return candidate.digest() == recorded;
+                                     });
+    if (issued == state.authorizations.end()) {
+      return Result<AuthorizationOutcome>::Err(
+          ErrorCode::Fenced, "the request was committed as state sequence " +
+                                 replay.value()->resulting_sequence.ToString() +
+                                 "; its authorization is no longer retained");
     }
+    outcome.authorization = *issued;
     outcome.replayed = true;
     outcome.state_sequence = replay.value()->resulting_sequence;
     return Result<AuthorizationOutcome>::Ok(std::move(outcome));
@@ -434,6 +515,15 @@ Result<AuthorizationOutcome> Coordinator::Authorize(const AuthorizationRequest& 
         ErrorCode::PreconditionFailed,
         "no committed mode decision exists, so no restriction may be authorized");
   }
+  const RestrictionSet restrictions = CurrentRestrictions();
+  if (!(restrictions.digest() == next.last_decision.restrictions_digest)) {
+    // The policy of this process does not define what the decision imposed: it
+    // lacks the mode or restricts other services.
+    return Result<AuthorizationOutcome>::Err(
+        ErrorCode::PreconditionFailed,
+        "the decision in force was made under other restrictions than this policy defines; "
+        "evaluate before authorizing");
+  }
   auto expires = Advance(request.now_ms, request.ttl_ms);
   if (!expires) {
     return Result<AuthorizationOutcome>::Err(expires.status());
@@ -456,7 +546,7 @@ Result<AuthorizationOutcome> Coordinator::Authorize(const AuthorizationRequest& 
   authorization.incarnation = next.committed.incarnation;
   authorization.issued_at_ms = request.now_ms;
   authorization.expires_at_ms = expires.value();
-  authorization.restrictions = CurrentRestrictions();
+  authorization.restrictions = restrictions;
 
   AuthorizationOutcome outcome;
   outcome.authorization = authorization;
@@ -488,11 +578,14 @@ Result<AuthorizationOutcome> Coordinator::Authorize(const AuthorizationRequest& 
 Result<RecordOutcome> Coordinator::RecordAcknowledgement(
     const AcknowledgementRequest& request) {
   std::lock_guard<std::mutex> guard(mutex_);
-  const Digest request_digest = RequestDigest(
+  const Digest released_digest = RequestDigest(
       OperationKind::Acknowledge, request.envelope, request.recorded_at_ms, Tick(),
       Digest::Zero(), Digest::Zero(),
       static_cast<std::uint64_t>(request.status));
-  auto replay = LookupReplay(request.envelope.idempotency_key, request_digest,
+  const Digest request_digest = Complete(
+      released_digest,
+      PartsDigest(request.authorization.value(), {request.adjacent_owner, request.detail}));
+  auto replay = LookupReplay(request.envelope.idempotency_key, request_digest, released_digest,
                              OperationKind::Acknowledge);
   if (!replay) {
     return Result<RecordOutcome>::Err(replay.status());
@@ -575,11 +668,14 @@ Result<RecordOutcome> Coordinator::RecordAcknowledgement(
 
 Result<RecordOutcome> Coordinator::RecordEffectVerification(const VerificationRequest& request) {
   std::lock_guard<std::mutex> guard(mutex_);
-  const Digest request_digest = RequestDigest(
+  const Digest released_digest = RequestDigest(
       OperationKind::VerifyEffect, request.envelope, request.observed_at_ms, Tick(),
       request.effect_digest, request.source_digest,
       static_cast<std::uint64_t>(request.outcome));
-  auto replay = LookupReplay(request.envelope.idempotency_key, request_digest,
+  const Digest request_digest = Complete(
+      released_digest,
+      PartsDigest(request.authorization.value(), {request.adjacent_owner, request.detail}));
+  auto replay = LookupReplay(request.envelope.idempotency_key, request_digest, released_digest,
                              OperationKind::VerifyEffect);
   if (!replay) {
     return Result<RecordOutcome>::Err(replay.status());
@@ -588,6 +684,13 @@ Result<RecordOutcome> Coordinator::RecordEffectVerification(const VerificationRe
     RecordOutcome outcome;
     outcome.replayed = true;
     outcome.state_sequence = replay.value()->resulting_sequence;
+    const std::vector<EffectVerificationRecord>& verifications = store_->state().verifications;
+    const Digest& recorded = replay.value()->result_digest;
+    const auto kept = std::find_if(verifications.begin(), verifications.end(),
+                                   [&recorded](const EffectVerificationRecord& candidate) {
+                                     return candidate.digest() == recorded;
+                                   });
+    outcome.stale_binding = kept != verifications.end() && kept->stale_binding;
     return Result<RecordOutcome>::Ok(std::move(outcome));
   }
   Status envelope = EnforceEnvelope(request.envelope);
@@ -662,11 +765,13 @@ Result<RecordOutcome> Coordinator::RecordEffectVerification(const VerificationRe
 
 Result<LatchClearOutcome> Coordinator::ClearLatch(const LatchClearRequest& request) {
   std::lock_guard<std::mutex> guard(mutex_);
-  const Digest request_digest =
+  const Digest released_digest =
       RequestDigest(OperationKind::ClearLatch, request.envelope, request.context.now_ms,
                     request.context.tick, request.evidence.digest(), request.latch_cause_digest,
                     request.evidence.revision().value());
-  auto replay = LookupReplay(request.envelope.idempotency_key, request_digest,
+  const Digest request_digest =
+      Complete(released_digest, PartsDigest(0, {request.authority_reference}));
+  auto replay = LookupReplay(request.envelope.idempotency_key, request_digest, released_digest,
                              OperationKind::ClearLatch);
   if (!replay) {
     return Result<LatchClearOutcome>::Err(replay.status());
@@ -674,7 +779,8 @@ Result<LatchClearOutcome> Coordinator::ClearLatch(const LatchClearRequest& reque
   if (replay.value() != nullptr) {
     LatchClearOutcome outcome;
     outcome.replayed = true;
-    outcome.cleared = false;
+    // Only a clear that took place is recorded under a key.
+    outcome.cleared = true;
     outcome.state_sequence = replay.value()->resulting_sequence;
     return Result<LatchClearOutcome>::Ok(std::move(outcome));
   }

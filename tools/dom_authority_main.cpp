@@ -152,9 +152,14 @@ int ServeAuthorize(Session& session, const dom::tools::Arguments& arguments) {
 }  // namespace
 
 int main(int argc, char** argv) {
-  auto arguments = dom::tools::ParseArguments(argc, argv);
+  auto arguments = dom::tools::ParseArguments(dom::tools::ProcessArguments(argc, argv));
   if (!arguments) {
     return dom::tools::Fail(arguments.status());
+  }
+  const dom::Status accepted = dom::tools::CheckArguments(
+      arguments.value(), 0, {"store", "policy", "incarnation", "authority"});
+  if (!accepted.ok()) {
+    return dom::tools::Fail(accepted);
   }
   auto directory = Require(arguments.value(), "store");
   auto policy_path = Require(arguments.value(), "policy");
@@ -223,22 +228,24 @@ int main(int argc, char** argv) {
       std::cout << "bye\n" << std::flush;
       return 0;
     }
-    std::vector<char*> raw;
-    raw.reserve(tokens.size());
-    for (std::string& item : tokens) {
-      raw.push_back(item.data());
-    }
-    auto parsed = dom::tools::ParseArguments(static_cast<int>(raw.size()), raw.data());
-    if (!parsed) {
-      return dom::tools::Fail(parsed.status());
-    }
+    // A command that cannot be understood is refused like any other failure; the
+    // holder keeps its authority and goes on serving.
+    const auto parsed = dom::tools::ParseArguments(tokens);
+    const auto serve = [&parsed](std::initializer_list<std::string_view> known, const auto& body) {
+      if (!parsed) {
+        return dom::tools::Fail(parsed.status());
+      }
+      const dom::Status understood = dom::tools::CheckArguments(parsed.value(), 0, known);
+      return understood.ok() ? body() : dom::tools::Fail(understood);
+    };
     int result = 0;
     if (tokens[0] == "status") {
-      result = ServeStatus(session);
+      result = serve({}, [&session] { return ServeStatus(session); });
     } else if (tokens[0] == "evaluate") {
-      result = ServeEvaluate(session, parsed.value());
+      result = serve({"evidence", "now-ms", "tick"},
+                     [&] { return ServeEvaluate(session, parsed.value()); });
     } else if (tokens[0] == "authorize") {
-      result = ServeAuthorize(session, parsed.value());
+      result = serve({"ttl-ms", "now-ms"}, [&] { return ServeAuthorize(session, parsed.value()); });
     } else {
       std::cout << "err unknown-command " << tokens[0] << "\n" << std::flush;
       continue;
@@ -247,6 +254,10 @@ int main(int argc, char** argv) {
       std::cout << "err command-failed " << tokens[0] << "\n";
     }
     std::cout << std::flush;
+    if (!std::cout) {
+      // Nobody can learn what this holder does any more.
+      return dom::tools::Finish(0);
+    }
   }
   return 0;
 }
